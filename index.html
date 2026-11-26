@@ -3943,8 +3943,10 @@ html.meow-entry-profile.meow-entry-ready #storyPage{display:block}
  async function readFeatured(){
   const key='meow_featured_banner_cache_v12';
   try{const cached=JSON.parse(sessionStorage.getItem(key)||'null');if(cached&&Date.now()-cached.time<90000)return cached.items}catch(_){}
-  try{const r=await fetch(DB+'/featuredBanner.json',{cache:'default'});if(!r.ok)throw Error('banner fetch');let v=await r.json();if(!v)v=[];if(!Array.isArray(v))v=Object.values(v);const items=v.filter(x=>x&&typeof x==='object').sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)).slice(0,5);try{sessionStorage.setItem(key,JSON.stringify({time:Date.now(),items}))}catch(_){}return items}
+  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),12000);
+  try{const r=await fetch(DB+'/featuredBanner.json',{cache:'default',signal:controller.signal});if(!r.ok)throw Error('banner fetch');let v=await r.json();if(!v)v=[];if(!Array.isArray(v))v=Object.values(v);const items=v.filter(x=>x&&typeof x==='object').sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)).slice(0,5);try{sessionStorage.setItem(key,JSON.stringify({time:Date.now(),items}))}catch(_){}return items}
   catch(e){try{return JSON.parse(sessionStorage.getItem(key)||'null')?.items||null}catch(_){return null}}
+  finally{clearTimeout(timeout)}
  }
  function storyFor(item){const id=String(get(item,'id','storyId','key'));const raw=(window.allStories||window.meowAllStories||{})[id];return {id, data:norm(raw||item), saved:item}}
  function draw(items){const signature=JSON.stringify(items.map(x=>[x.id,x.data?.updatedAt,x.data?.name,x.data?.summary,x.data?.tags]));if(signature===lastDrawSignature)return;lastDrawSignature=signature;const root=document.getElementById('meowFeaturedFive'),track=document.getElementById('meowFeaturedTrack'),dots=document.getElementById('meowFeaturedDots');if(!root||!track||!dots)return;const token=++renderToken;root.dataset.ready='1';track.innerHTML='';dots.innerHTML='';
@@ -3953,7 +3955,9 @@ html.meow-entry-profile.meow-entry-ready #storyPage{display:block}
  const sync=()=>{const cards=[...track.children],idx=Math.round(track.scrollLeft/(cards[0]?.offsetWidth+12));[...dots.children].forEach((d,i)=>d.classList.toggle('active',i===Math.max(0,Math.min(items.length-1,idx))))};track.onscroll=sync;
  }
  async function refresh(){const saved=await readFeatured();if(saved===null)return;selected=saved;const catalog=window.allStories||window.meowAllStories||{};const items=saved.map(storyFor).filter(x=>x.id);draw(items)}
- function waitCatalog(){const catalog=window.allStories||window.meowAllStories||{};if(Object.keys(catalog).length){refresh();return}setTimeout(waitCatalog,1600)}
+ // Draw the saved banner immediately, even if the story catalog is still loading.
+ // The saved banner entries may already contain enough metadata to show the cards.
+ function waitCatalog(){refresh();let tries=0;const check=()=>{const catalog=window.allStories||window.meowAllStories||{};if(Object.keys(catalog).length){refresh();return}if(++tries<20)setTimeout(check,1200)};check()}
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',waitCatalog,{once:true});else waitCatalog();
  // Firebase catalog renders asynchronously; re-read selected banner when catalog is ready.
  let autoBannerTimer=null;
@@ -6096,7 +6100,16 @@ async function loadStories(){
     // Đọc catalog hiện hành từ Firebase ở mỗi lần tải, không dùng session TTL để bỏ qua.
     let catalog = {};
     try {
-      const catalogSnap = await meowGetWithRetry(ref(db, MEOW_CATALOG_PATH), 3);
+      // Firebase SDK reads can remain pending on some Android/local-file browsers.
+      // Bound this wait so the REST compatibility fallback can take over.
+      let catalogTimer;
+      let catalogSnap;
+      try {
+        catalogSnap = await Promise.race([
+          meowGetWithRetry(ref(db, MEOW_CATALOG_PATH), 2),
+          new Promise((_, reject) => { catalogTimer = setTimeout(() => reject(new Error("Hết thời gian chờ storyCatalog")), 12000); })
+        ]);
+      } finally { clearTimeout(catalogTimer); }
       if (catalogSnap.exists()) catalog = meowNormalizeCatalog(catalogSnap.val());
     } catch (catalogError) {
       console.warn("Meow: chưa đọc được storyCatalog, sẽ kiểm tra trực tiếp /stories", catalogError);
@@ -6163,6 +6176,7 @@ async function loadStories(){
     }
   }
 }
+window.loadStories = loadStories;
 
 /* =========================================================
    LIVE CATALOG SYNC — danh sách truyện/metadata tự cập nhật
@@ -13562,7 +13576,8 @@ $('mwsReset').addEventListener('click',()=>{settings=clean({});save()});
 window.addEventListener('storage',e=>{if(e.key==='MEOW_ID'||e.key==='meowCustomerId')syncAccount()});
 window.addEventListener('meow:account-logged-out',()=>syncAccount());
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncAccount()});
-setInterval(syncAccount,1500);
+// Safe performance: reduce idle account polling; account/storage events still sync immediately.
+setInterval(syncAccount,5000);
 syncAccount();
 })();
 </script>
@@ -13852,7 +13867,9 @@ function meowChatLastRead(){const saved=Number(localStorage.getItem(meowChatRead
 function meowChatMarkRead(){if(userId())localStorage.setItem(meowChatReadKey(),String(Date.now()));if(meowChatUnreadBadge){meowChatUnreadBadge.hidden=true;meowChatUnreadBadge.textContent='0';}}
 let meowChatUnreadStop=null;
 function meowChatStartUnreadWatch(){
- if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}
+ // Do not keep a full-tree realtime listener alive in background tabs.
+ if(document.hidden){if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}return;}
+ if(meowChatUnreadStop)return;
  const badge=meowChatUnreadBadge;if(!badge)return;
  const uid=String(userId()||'');if(!uid){badge.hidden=true;return;}
  const unreadRef=ref(db,'meowChat/messages');
@@ -13872,6 +13889,11 @@ function meowChatStartUnreadWatch(){
  },()=>{badge.hidden=true;});
  meowChatUnreadStop=()=>off(unreadRef,'value',cb);
 }
+// Reconnect the unread counter when the tab becomes visible again.
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}}
+ else meowChatStartUnreadWatch();
+});
 meowChatStartUnreadWatch();
 $('meowChatOpen')?.addEventListener('click',()=>{meowChatMarkRead();$('meowChatOverlay').hidden=false;subscribeRooms();subscribeMessages();get(ref(db,'meowChat/roles')).then(s=>{roles=s.val()||{};updateRoomLockUI();subscribeMessages()}).catch(()=>{});status(userId()?'Sẵn sàng trò chuyện':'Đăng nhập Mini Meow để gửi tin nhắn')});
 function close(){meowChatMarkRead();stopRooms?.();stopMessages?.();stopRooms=stopMessages=null;$('meowChatOverlay').hidden=true}
@@ -15109,7 +15131,8 @@ html body.meowSiteDark #loginPage .meowLoginBox{
   ['meow:stories-updated','meow:catalog-ready','meow:chapters-updated','meow:firebase-data-ready'].forEach(function(name){window.addEventListener(name,refresh)});
   document.addEventListener('visibilitychange',function(){if(!document.hidden)refresh()});
   // Refresh periodically from data already in memory; never download entire chapter texts just for footer.
-  setInterval(function(){if(!document.hidden)refresh()},15000);
+  // Stats are also refreshed by data events; this is only a low-frequency fallback.
+  setInterval(function(){if(!document.hidden)refresh()},60000);
 })();
 </script>
 
@@ -15499,7 +15522,8 @@ html body>#loginPage.meowAuthVisible .meowLoginBox.meow-fold-active{width:min(94
  }
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',sync);else sync();
  document.addEventListener('meow:ranking-updated',sync);
- setInterval(sync,12000);
+ // The ranking/data events perform immediate updates; keep only a quiet fallback.
+ setInterval(()=>{if(!document.hidden)sync()},60000);
 })();
 </script>
 
