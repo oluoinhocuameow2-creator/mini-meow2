@@ -3943,10 +3943,8 @@ html.meow-entry-profile.meow-entry-ready #storyPage{display:block}
  async function readFeatured(){
   const key='meow_featured_banner_cache_v12';
   try{const cached=JSON.parse(sessionStorage.getItem(key)||'null');if(cached&&Date.now()-cached.time<90000)return cached.items}catch(_){}
-  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),12000);
-  try{const r=await fetch(DB+'/featuredBanner.json',{cache:'default',signal:controller.signal});if(!r.ok)throw Error('banner fetch');let v=await r.json();if(!v)v=[];if(!Array.isArray(v))v=Object.values(v);const items=v.filter(x=>x&&typeof x==='object').sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)).slice(0,5);try{sessionStorage.setItem(key,JSON.stringify({time:Date.now(),items}))}catch(_){}return items}
+  try{const r=await fetch(DB+'/featuredBanner.json',{cache:'default'});if(!r.ok)throw Error('banner fetch');let v=await r.json();if(!v)v=[];if(!Array.isArray(v))v=Object.values(v);const items=v.filter(x=>x&&typeof x==='object').sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)).slice(0,5);try{sessionStorage.setItem(key,JSON.stringify({time:Date.now(),items}))}catch(_){}return items}
   catch(e){try{return JSON.parse(sessionStorage.getItem(key)||'null')?.items||null}catch(_){return null}}
-  finally{clearTimeout(timeout)}
  }
  function storyFor(item){const id=String(get(item,'id','storyId','key'));const raw=(window.allStories||window.meowAllStories||{})[id];return {id, data:norm(raw||item), saved:item}}
  function draw(items){const signature=JSON.stringify(items.map(x=>[x.id,x.data?.updatedAt,x.data?.name,x.data?.summary,x.data?.tags]));if(signature===lastDrawSignature)return;lastDrawSignature=signature;const root=document.getElementById('meowFeaturedFive'),track=document.getElementById('meowFeaturedTrack'),dots=document.getElementById('meowFeaturedDots');if(!root||!track||!dots)return;const token=++renderToken;root.dataset.ready='1';track.innerHTML='';dots.innerHTML='';
@@ -3955,9 +3953,7 @@ html.meow-entry-profile.meow-entry-ready #storyPage{display:block}
  const sync=()=>{const cards=[...track.children],idx=Math.round(track.scrollLeft/(cards[0]?.offsetWidth+12));[...dots.children].forEach((d,i)=>d.classList.toggle('active',i===Math.max(0,Math.min(items.length-1,idx))))};track.onscroll=sync;
  }
  async function refresh(){const saved=await readFeatured();if(saved===null)return;selected=saved;const catalog=window.allStories||window.meowAllStories||{};const items=saved.map(storyFor).filter(x=>x.id);draw(items)}
- // Draw the saved banner immediately, even if the story catalog is still loading.
- // The saved banner entries may already contain enough metadata to show the cards.
- function waitCatalog(){refresh();let tries=0;const check=()=>{const catalog=window.allStories||window.meowAllStories||{};if(Object.keys(catalog).length){refresh();return}if(++tries<20)setTimeout(check,1200)};check()}
+ function waitCatalog(){const catalog=window.allStories||window.meowAllStories||{};if(Object.keys(catalog).length){refresh();return}setTimeout(waitCatalog,1600)}
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',waitCatalog,{once:true});else waitCatalog();
  // Firebase catalog renders asynchronously; re-read selected banner when catalog is ready.
  let autoBannerTimer=null;
@@ -4772,14 +4768,24 @@ function meowNetworkNotice(message, mode = "info") {
   if (el._hideTimer) clearTimeout(el._hideTimer);
   if (mode === "ok") el._hideTimer = setTimeout(() => { if (el.isConnected) el.remove(); }, 2200);
 }
-async function meowGetWithRetry(databaseRef, attempts = 3) {
+async function meowGetWithRetry(databaseRef, attempts = 3, timeoutMs = 12000) {
   let lastError;
   for (let i = 0; i < attempts; i++) {
     if (typeof navigator !== "undefined" && navigator.onLine === false) throw new Error("Thiết bị đang ngoại tuyến");
-    try { return await get(databaseRef); }
-    catch (error) {
+    let timer = null;
+    try {
+      // Firebase get() có thể chờ rất lâu trên một số mạng/iPhone; giới hạn thời gian
+      // chờ để giao diện không bị khóa vô thời hạn. Promise gốc không bị hủy.
+      const read = get(databaseRef);
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Firebase read timeout")), timeoutMs);
+      });
+      return await Promise.race([read, timeout]);
+    } catch (error) {
       lastError = error;
-      if (i < attempts - 1) await new Promise(resolve => setTimeout(resolve, 450 * (i + 1)));
+      if (i < attempts - 1) await new Promise(resolve => setTimeout(resolve, 350 * (i + 1)));
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
   throw lastError || new Error("Không thể kết nối Firebase");
@@ -5025,8 +5031,10 @@ async function meowLoadLegacyLightCatalog() {
 
   // 🐾 Tải nhóm nhỏ để Firebase không bị dồn quá nhiều yêu cầu cùng lúc.
   // Chỉ render nhóm đầu tiên ngay lập tức; các nhóm sau được gom lại để tránh giật giao diện.
-  const MEOW_STORY_BATCH_SIZE = 5;
-  const MEOW_RENDER_EVERY_BATCHES = 4; // cập nhật giao diện sau mỗi 20 truyện
+  // Nhóm nhỏ hơn để hạn chế đỉnh RAM/network trên Safari iPhone và Android đời cũ.
+  // Render nhóm đầu tiên sớm; các nhóm tiếp theo vẫn được đồng bộ đầy đủ.
+  const MEOW_STORY_BATCH_SIZE = 2;
+  const MEOW_RENDER_EVERY_BATCHES = 4; // cập nhật giao diện sau mỗi 8 truyện
   let completedBatches = 0;
   let pendingStoryCount = 0;
   for (let start = 0; start < ids.length; start += MEOW_STORY_BATCH_SIZE) {
@@ -6078,105 +6086,127 @@ function logout(){
    LOAD STORIES
 ========================================================= */
 
+let meowLoadStoriesPromise = null;
+let meowLegacyCatalogSyncPromise = null;
+let meowLegacyCatalogLastSyncAt = 0;
+const MEOW_LEGACY_CATALOG_REFRESH_MS = 90000;
+
 async function loadStories(){
-  const grid = document.getElementById("storyGrid");
-  if (!grid) return;
-  const cached = meowReadCatalogCache();
-  let renderedCache = false;
+  // Chống nhiều lời gọi đồng thời từ các lớp điều hướng/khôi phục trang.
+  if (meowLoadStoriesPromise) return meowLoadStoriesPromise;
 
-  // Cache chỉ dùng để vẽ giao diện tức thì; không được quyền chặn đồng bộ mới.
-  if (cached && Object.keys(cached).length) {
-    allStories = { ...(allStories || {}), ...cached };
-    meowCatalogMode = true;
-    renderedCache = true;
-    renderStories();
-    const note = document.getElementById("meowShelfNote");
-    if (note) note.dataset.syncState = "cached";
-  } else {
-    grid.innerHTML = `<div class="meowEmpty">🐾 Đang tải thư viện truyện mới nhất...</div>`;
-  }
+  meowLoadStoriesPromise = (async () => {
+    const grid = document.getElementById("storyGrid");
+    if (!grid) return;
 
-  try {
-    // Đọc catalog hiện hành từ Firebase ở mỗi lần tải, không dùng session TTL để bỏ qua.
-    let catalog = {};
-    try {
-      // Firebase SDK reads can remain pending on some Android/local-file browsers.
-      // Bound this wait so the REST compatibility fallback can take over.
-      let catalogTimer;
-      let catalogSnap;
-      try {
-        catalogSnap = await Promise.race([
-          meowGetWithRetry(ref(db, MEOW_CATALOG_PATH), 2),
-          new Promise((_, reject) => { catalogTimer = setTimeout(() => reject(new Error("Hết thời gian chờ storyCatalog")), 12000); })
-        ]);
-      } finally { clearTimeout(catalogTimer); }
-      if (catalogSnap.exists()) catalog = meowNormalizeCatalog(catalogSnap.val());
-    } catch (catalogError) {
-      console.warn("Meow: chưa đọc được storyCatalog, sẽ kiểm tra trực tiếp /stories", catalogError);
-    }
+    const cached = meowReadCatalogCache() || {};
+    const hasCache = Object.keys(cached).length > 0;
 
-    // Đối chiếu trực tiếp /stories để bắt cả truyện đã đăng nhưng catalog chưa cập nhật.
-    let legacy = {};
-    try {
-      legacy = await meowLoadLegacyLightCatalog();
-    } catch (legacyError) {
-      console.warn("Meow: chưa đối chiếu được danh sách /stories", legacyError);
-    }
-
-    const merged = { ...(allStories || {}), ...(cached || {}) };
-    for (const id of new Set([...Object.keys(catalog), ...Object.keys(legacy)])) {
-      const c = catalog[id] || {};
-      const l = legacy[id] || {};
-      const info = { ...(c.info || {}), ...(l.info || {}) };
-      merged[id] = {
-        ...c, ...l,
-        info: meowNormalizeStoryInfo(info),
-        chapterCount: Number(l.chapterCount ?? c.chapterCount ?? 0) || 0,
-        _catalogOnly: true
-      };
-      // Không làm mất full story đã tải trong phiên hiện tại.
-      if (allStories[id]?.chapters) {
-        merged[id] = {
-          ...allStories[id], ...merged[id],
-          info: { ...(allStories[id].info || {}), ...merged[id].info },
-          chapters: allStories[id].chapters
-        };
-      }
-    }
-
-    if (!Object.keys(merged).length) {
-      if (renderedCache) {
-        meowNetworkNotice("📚 Máy chủ chưa trả dữ liệu mới; Meow tạm giữ danh sách đã lưu.", "info");
-        return;
-      }
-      allStories = {};
+    // Vẽ cache ngay trong lượt đầu, không chờ Firebase hay danh sách legacy.
+    if (hasCache) {
+      allStories = { ...(allStories || {}), ...cached };
       meowCatalogMode = true;
-      grid.innerHTML = `<div class="meowEmpty">📚 Chưa có truyện hoặc Firebase chưa cho phép đọc danh sách.</div>`;
+      renderStories();
+      const note = document.getElementById("meowShelfNote");
+      if (note) note.dataset.syncState = "cached";
+    } else if (!grid.children.length) {
+      grid.innerHTML = `<div class="meowEmpty">🐾 Đang mở thư viện truyện…</div>`;
+    }
+
+    let catalog = {};
+    let catalogError = null;
+    try {
+      const catalogSnap = await meowGetWithRetry(ref(db, MEOW_CATALOG_PATH), 2, 9000);
+      if (catalogSnap.exists()) catalog = meowNormalizeCatalog(catalogSnap.val());
+    } catch (error) {
+      catalogError = error;
+      console.warn("Meow: chưa đọc được storyCatalog, sẽ giữ cache và kiểm tra /stories", error);
+    }
+
+    // Catalog nhẹ được ưu tiên hiển thị ngay; không đợi quét toàn bộ /stories.
+    if (Object.keys(catalog).length) {
+      const mergedFast = { ...(allStories || {}), ...cached };
+      for (const [id, entry] of Object.entries(catalog)) {
+        const previous = allStories[id] || cached[id] || {};
+        mergedFast[id] = previous.chapters
+          ? { ...previous, ...entry, info:{ ...(previous.info || {}), ...(entry.info || {}) }, chapters:previous.chapters }
+          : { ...previous, ...entry, info:{ ...(previous.info || {}), ...(entry.info || {}) } };
+      }
+      allStories = mergedFast;
+      meowCatalogMode = true;
+      meowRenderRecentUpdates(mergedFast);
+      renderStories();
+      // Cache lưu nền sau khi giao diện đã có thể tương tác.
+      const saveCatalog = () => { try { meowSaveCatalogCache(mergedFast); } catch (_) {} };
+      if ("requestIdleCallback" in window) requestIdleCallback(saveCatalog, { timeout:1200 });
+      else setTimeout(saveCatalog, 80);
+      const note = document.getElementById("meowShelfNote");
+      if (note) note.dataset.syncState = "live";
+    }
+
+    // Quét /stories để bắt truyện cũ chưa có trong storyCatalog.
+    // Chạy nền khi catalog/cache đã đủ để vẽ, tránh chặn lần mở trang đầu.
+    if (!meowLegacyCatalogSyncPromise && Date.now() - meowLegacyCatalogLastSyncAt >= MEOW_LEGACY_CATALOG_REFRESH_MS) {
+      meowLegacyCatalogSyncPromise = (async () => {
+        try {
+          const legacy = await meowLoadLegacyLightCatalog();
+          meowLegacyCatalogLastSyncAt = Date.now();
+          const merged = { ...(allStories || {}), ...(cached || {}) };
+          for (const id of new Set([...Object.keys(catalog), ...Object.keys(legacy)])) {
+            const c = catalog[id] || {};
+            const l = legacy[id] || {};
+            const info = { ...(c.info || {}), ...(l.info || {}) };
+            const previous = allStories[id] || {};
+            merged[id] = {
+              ...previous, ...c, ...l,
+              info: meowNormalizeStoryInfo({ ...(previous.info || {}), ...info }),
+              chapterCount: Number(l.chapterCount ?? c.chapterCount ?? previous.chapterCount ?? 0) || 0,
+              _catalogOnly: !previous.chapters
+            };
+            if (previous.chapters) merged[id].chapters = previous.chapters;
+          }
+          if (Object.keys(merged).length) {
+            allStories = merged;
+            meowCatalogMode = true;
+            meowRenderRecentUpdates(merged);
+            meowSaveCatalogCache(merged);
+            renderStories();
+            const note = document.getElementById("meowShelfNote");
+            if (note && currentShelf === "public" && !currentGenreFilter) {
+              note.innerText = "📚 Danh sách truyện đã được đồng bộ mới nhất từ máy chủ.";
+              note.dataset.syncState = "live";
+            }
+          }
+          return true;
+        } catch (error) {
+          console.warn("Meow: đồng bộ bổ sung /stories chưa hoàn tất", error);
+          if (!hasCache && !Object.keys(catalog).length && !Object.keys(allStories || {}).length) {
+            grid.innerHTML = `<div class="meowEmpty">❌ Chưa tải được danh sách truyện. Kiểm tra Wi-Fi rồi bấm tải lại nha bà. <button type="button" onclick="loadStories()" style="margin:10px;padding:9px 14px;border:0;border-radius:14px;background:#ff7aa2;color:#fff;font-weight:700">↻ Thử lại</button></div>`;
+            meowNetworkNotice("📶 Firebase chưa phản hồi. Bà kiểm tra Wi-Fi rồi thử lại nha.", "error");
+          }
+          return false;
+        } finally {
+          meowLegacyCatalogSyncPromise = null;
+        }
+      })();
+    }
+
+    // Nếu catalog có dữ liệu thì trả quyền tương tác ngay; legacy tiếp tục đồng bộ nền.
+    if (Object.keys(catalog).length || hasCache || Object.keys(allStories || {}).length) {
+      if (catalogError && hasCache) {
+        meowNetworkNotice("📚 Đang dùng danh sách đã lưu; Meow sẽ đồng bộ lại khi máy chủ ổn định.", "info");
+      }
       return;
     }
 
-    allStories = merged;
-    meowCatalogMode = true;
-    meowRenderRecentUpdates(merged);
-    meowSaveCatalogCache(merged);
-    try { sessionStorage.setItem("meowCatalogLastSync", String(Date.now())); } catch (_) {}
-    renderStories();
-    const note = document.getElementById("meowShelfNote");
-    if (note && currentShelf === "public" && !currentGenreFilter) {
-      note.innerText = "📚 Danh sách truyện đã được đồng bộ mới nhất từ máy chủ.";
-      note.dataset.syncState = "live";
-    }
-  } catch (error) {
-    console.error("Meow loadStories:", error);
-    if (renderedCache) {
-      meowNetworkNotice("📚 Chưa kết nối được máy chủ; Meow tạm giữ danh sách đã lưu và sẽ đồng bộ lại khi có mạng.", "info");
-    } else {
-      grid.innerHTML = `<div class="meowEmpty">❌ Chưa tải được danh sách truyện. Kiểm tra Wi-Fi rồi bấm tải lại nha bà. <button type="button" onclick="loadStories()" style="margin:10px;padding:9px 14px;border:0;border-radius:14px;background:#ff7aa2;color:#fff;font-weight:700">↻ Thử lại</button></div>`;
-      meowNetworkNotice("📶 Firebase chưa phản hồi sau vài lần thử. Bà kiểm tra Wi-Fi rồi thử lại nha.", "error");
-    }
-  }
+    // Lần truy cập đầu chưa có cache/catalog: đợi nhóm legacy đầu tiên để hiện truyện.
+    await meowLegacyCatalogSyncPromise;
+  })().finally(() => {
+    meowLoadStoriesPromise = null;
+  });
+
+  return meowLoadStoriesPromise;
 }
-window.loadStories = loadStories;
 
 /* =========================================================
    LIVE CATALOG SYNC — danh sách truyện/metadata tự cập nhật
@@ -13576,8 +13606,7 @@ $('mwsReset').addEventListener('click',()=>{settings=clean({});save()});
 window.addEventListener('storage',e=>{if(e.key==='MEOW_ID'||e.key==='meowCustomerId')syncAccount()});
 window.addEventListener('meow:account-logged-out',()=>syncAccount());
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncAccount()});
-// Safe performance: reduce idle account polling; account/storage events still sync immediately.
-setInterval(syncAccount,5000);
+setInterval(syncAccount,1500);
 syncAccount();
 })();
 </script>
@@ -13867,9 +13896,7 @@ function meowChatLastRead(){const saved=Number(localStorage.getItem(meowChatRead
 function meowChatMarkRead(){if(userId())localStorage.setItem(meowChatReadKey(),String(Date.now()));if(meowChatUnreadBadge){meowChatUnreadBadge.hidden=true;meowChatUnreadBadge.textContent='0';}}
 let meowChatUnreadStop=null;
 function meowChatStartUnreadWatch(){
- // Do not keep a full-tree realtime listener alive in background tabs.
- if(document.hidden){if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}return;}
- if(meowChatUnreadStop)return;
+ if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}
  const badge=meowChatUnreadBadge;if(!badge)return;
  const uid=String(userId()||'');if(!uid){badge.hidden=true;return;}
  const unreadRef=ref(db,'meowChat/messages');
@@ -13889,11 +13916,6 @@ function meowChatStartUnreadWatch(){
  },()=>{badge.hidden=true;});
  meowChatUnreadStop=()=>off(unreadRef,'value',cb);
 }
-// Reconnect the unread counter when the tab becomes visible again.
-document.addEventListener('visibilitychange',()=>{
- if(document.hidden){if(meowChatUnreadStop){meowChatUnreadStop();meowChatUnreadStop=null;}}
- else meowChatStartUnreadWatch();
-});
 meowChatStartUnreadWatch();
 $('meowChatOpen')?.addEventListener('click',()=>{meowChatMarkRead();$('meowChatOverlay').hidden=false;subscribeRooms();subscribeMessages();get(ref(db,'meowChat/roles')).then(s=>{roles=s.val()||{};updateRoomLockUI();subscribeMessages()}).catch(()=>{});status(userId()?'Sẵn sàng trò chuyện':'Đăng nhập Mini Meow để gửi tin nhắn')});
 function close(){meowChatMarkRead();stopRooms?.();stopMessages?.();stopRooms=stopMessages=null;$('meowChatOverlay').hidden=true}
@@ -15131,8 +15153,7 @@ html body.meowSiteDark #loginPage .meowLoginBox{
   ['meow:stories-updated','meow:catalog-ready','meow:chapters-updated','meow:firebase-data-ready'].forEach(function(name){window.addEventListener(name,refresh)});
   document.addEventListener('visibilitychange',function(){if(!document.hidden)refresh()});
   // Refresh periodically from data already in memory; never download entire chapter texts just for footer.
-  // Stats are also refreshed by data events; this is only a low-frequency fallback.
-  setInterval(function(){if(!document.hidden)refresh()},60000);
+  setInterval(function(){if(!document.hidden)refresh()},15000);
 })();
 </script>
 
@@ -15522,8 +15543,7 @@ html body>#loginPage.meowAuthVisible .meowLoginBox.meow-fold-active{width:min(94
  }
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',sync);else sync();
  document.addEventListener('meow:ranking-updated',sync);
- // The ranking/data events perform immediate updates; keep only a quiet fallback.
- setInterval(()=>{if(!document.hidden)sync()},60000);
+ setInterval(sync,12000);
 })();
 </script>
 
